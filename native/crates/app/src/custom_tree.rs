@@ -111,6 +111,9 @@ pub struct CustomTree {
     pub drag_and_drop: Option<DragAndDrop>,
     /// Parents whose children are being fetched, so a redraw does not ask again.
     pub fetching: HashSet<Option<String>>,
+    /// treeView.ts `TreeDataSource.getChildren`: parents whose last fetch failed, left unresolved and not asked
+    /// again until a refresh or the view showing, so a redraw does not ask every frame.
+    pub fetch_failed: HashSet<Option<String>>,
 }
 
 impl CustomTree {
