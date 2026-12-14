@@ -145,6 +145,19 @@ pub(super) enum Navigation {
     Ready(Value),
 }
 
+/// The keys `resolver_context` builds: the resolver's own over the configuration's. The configuration's map holds one
+/// entry per setting and stays shared instead of being copied per call (rscode#498).
+struct ResolverContext {
+    configuration: std::sync::Arc<HashMap<String, Value>>,
+    keys: HashMap<String, Value>,
+}
+
+impl crate::contextkey::Context for ResolverContext {
+    fn value(&self, key: &str) -> Option<&Value> {
+        self.keys.get(key).or_else(|| self.configuration.get(key))
+    }
+}
+
 /// The selection of a custom text editor whose navigation resolved.
 pub(super) fn custom_navigation(panel: &WebviewPanel) -> Option<&Value> {
     match &panel.custom.as_ref()?.navigation {
@@ -405,12 +418,12 @@ impl Workbench {
 
     /// The root context service's keys an editor's `when` reads: the configuration's, the extensions' and
     /// `isEditContextSupported`. The focus-scoped keys of `key_context` live in scoped services upstream.
-    fn resolver_context(&self) -> std::collections::HashMap<String, Value> {
-        let mut context = self.settings.lock().unwrap().configuration.context_keys();
-        context.insert("isEditContextSupported".into(), json!(crate::webview::EDIT_CONTEXT_SUPPORTED));
+    fn resolver_context(&self) -> ResolverContext {
+        let mut keys = HashMap::new();
+        keys.insert("isEditContextSupported".into(), json!(crate::webview::EDIT_CONTEXT_SUPPORTED));
         // `setContext` writes the same global service, so it overrides a built-in key.
-        context.extend(self.context_keys.clone());
-        context
+        keys.extend(self.context_keys.clone());
+        ResolverContext { configuration: self.settings.lock().unwrap().configuration.context_keys(), keys }
     }
 
     /// `isUnavailableEditor`: the editor is registered, but its `when` does not hold.
@@ -1430,6 +1443,20 @@ mod tests {
         assert_eq!(ranks(true), [RANK_DEFAULT, 1, RANK_BUILTIN, 0]);
         let contributions = custom_editor_contributions(&[extension(false, editors)]);
         assert_eq!((contributions[1].provider.as_str(), contributions[1].patterns.len()), ("Hex", 2));
+    }
+
+    /// rscode#498: the resolver's keys lie over the shared configuration map instead of being extended into a copy of
+    /// it, so a `when` reads the same keys with the same values as it did from the copy.
+    #[test]
+    fn the_resolver_context_reads_the_configuration_under_the_keys_it_sets() {
+        let configuration = HashMap::from([("config.git.enabled".to_owned(), json!(true)), ("isEditContextSupported".to_owned(), json!(false))]);
+        let keys = HashMap::from([("isEditContextSupported".to_owned(), json!(true)), ("hexEditor.ready".to_owned(), json!(true))]);
+        let context = ResolverContext { configuration: std::sync::Arc::new(configuration), keys };
+        let holds = |when| crate::walkthroughs::when_holds(Some(when), &context);
+        assert!(holds("config.git.enabled && hexEditor.ready"), "a setting's key and a key the resolver set");
+        assert!(!holds("config.git.missing"), "a key no layer holds is undefined");
+        // `setContext` and `isEditContextSupported` won over the configuration's value in the copy, as they do here.
+        assert!(holds("isEditContextSupported"));
     }
 
     /// notebookServiceImpl.ts `_setupHandler`: a notebook type already contributed is not registered again.
