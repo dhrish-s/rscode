@@ -106,7 +106,7 @@ const plist = {
 	NSHighResolutionCapable: true,
 	// Electron's Info.plist carries these two, which is why the reference build asks for access and shows up in
 	// System Settings. Without them macOS denies the microphone and the camera without a prompt, so an extension
-	// that records from the extension host (speech to text) and a webview's getUserMedia both get silence.
+	// that records from the extension host (speech to text) gets silence.
 	NSMicrophoneUsageDescription: `${product.nameLong} needs access to the microphone.`,
 	NSCameraUsageDescription: `${product.nameLong} needs access to the camera.`,
 	NSSupportsAutomaticGraphicsSwitching: true,
