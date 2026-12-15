@@ -98,6 +98,9 @@ pub struct TextDocument {
     pub tokens: Tokenization,
     /// `TextModel.isTooLargeForTokenization`, decided at creation: no tokens, folding, word highlights or sticky scroll.
     pub too_large_for_tokenization: bool,
+    /// `TextModel.isTooLargeForSyncing`, decided at creation: over `_MODEL_SYNC_LIMIT`, so the extension host never
+    /// gets the model (`shouldSynchronizeModel`).
+    pub too_large_for_syncing: bool,
     /// Why the file editor shows the editor placeholder in place of this empty model.
     pub open_error: Option<OpenError>,
 }
@@ -113,6 +116,9 @@ pub enum OpenError {
     NotFound,
     /// Any other read error.
     Failed,
+    /// `createEditorOpenError(message, [], { forceMessage: true, forceSeverity: Severity.Info })`: the message
+    /// with the info icon and the default Try Again and Show Logs.
+    Info(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -189,7 +195,8 @@ impl TextDocument {
         let eol = found_eol.unwrap_or_else(|| default_eol(settings, path, &language_id));
         let too_large_for_tokenization = too_large_for_tokenization(text, lines.len(), settings, path, &language_id);
         let tokens = languages.tokenization(&language_id, settings, too_large_for_tokenization, &lines);
-        TextDocument { scheme: scheme.to_string(), path: path.to_path_buf(), lines, eol, encoding, language_id, indentation, off_side, folding_markers, word_pattern, block_comment, tokens, too_large_for_tokenization, open_error: None }
+        let too_large_for_syncing = too_large_for_syncing(text);
+        TextDocument { scheme: scheme.to_string(), path: path.to_path_buf(), lines, eol, encoding, language_id, indentation, off_side, folding_markers, word_pattern, block_comment, tokens, too_large_for_tokenization, too_large_for_syncing, open_error: None }
     }
 
     pub fn uri_string(&self) -> String {
@@ -584,7 +591,7 @@ pub fn word_occurrences(lines: &[String], word: &str) -> Vec<(usize, Range<usize
 pub fn line_overflow(text: &str, limit: Option<usize>) -> Option<(usize, usize, String)> {
     let limit = limit.filter(|limit| text.len() > *limit)?;
     let (byte, _) = text.char_indices().nth(limit)?;
-    Some((limit, byte, format!("Show more ({})", overflowing_char_count(text[byte..].chars().count()))))
+    Some((limit, byte, crate::nls::localize_args("vs/editor/common/viewLayout/viewLineRenderer#showMore", "Show more ({0})", &[&overflowing_char_count(text[byte..].chars().count())])))
 }
 
 /// viewLines.css .mtkoverflow: the label in the editor font, 4px padding and a 1px border on both sides.
@@ -595,7 +602,7 @@ pub fn show_more_width(label: &str, char_width: f32) -> f32 {
 /// viewLineRenderer.ts `renderOverflowingCharCount`.
 fn overflowing_char_count(count: usize) -> String {
     match count {
-        0..1024 => format!("{count} chars"),
+        0..1024 => crate::nls::localize_args("vs/editor/common/viewLayout/viewLineRenderer#overflow.chars", "{0} chars", &[&count.to_string()]),
         1024..1_048_576 => format!("{:.1} KB", count as f64 / 1024.),
         _ => format!("{:.1} MB", count as f64 / 1024. / 1024.),
     }
@@ -659,6 +666,24 @@ pub fn set_full_width_columns(columns: f32) {
     FULL_WIDTH_COLUMNS.set(columns);
 }
 
+thread_local! {
+    /// The columns an emoji is drawn in, its advance in the fallback emoji font over the editor font's half-width
+    /// one, as the UI thread measured it (`EditorMetrics::measure`): two columns until it is measured, and never
+    /// under two, so a system without an emoji font keeps the width a terminal grid gives. An emoji font is
+    /// monospaced, so one emoji measures them all. Only a decoration's content box reads this
+    /// (`decoration_types::ContentStyle::text_columns`); the editor's own text keeps upstream's column math, where
+    /// `char_columns` already gives two columns to every char above U+FFFF, emoji among them.
+    static EMOJI_COLUMNS: Cell<f32> = const { Cell::new(2.) };
+}
+
+pub fn emoji_columns() -> f32 {
+    EMOJI_COLUMNS.get()
+}
+
+pub fn set_emoji_columns(columns: f32) {
+    EMOJI_COLUMNS.set(columns.max(2.));
+}
+
 /// The char index nearest to x `target` in columns, for a click on the text.
 pub fn column_at_visible(line: &str, target: f32, tab_size: usize) -> usize {
     let (mut visible, mut x) = (0, 0.);
@@ -671,6 +696,15 @@ pub fn column_at_visible(line: &str, target: f32, tab_size: usize) -> usize {
         visible += char_columns(c, visible, tab_size);
     }
     line.chars().count()
+}
+
+/// textModel.ts `_MODEL_SYNC_LIMIT`: 50 MB of UTF-16 units, the line ends counted.
+const MODEL_SYNC_LIMIT: usize = 50 * 1024 * 1024;
+
+/// textModel.ts `_isTooLargeForSyncing`: the text is over `MODEL_SYNC_LIMIT`. A UTF-16 length is at most the UTF-8
+/// one, so only a long text needs counting.
+pub(crate) fn too_large_for_syncing(text: &str) -> bool {
+    text.len() > MODEL_SYNC_LIMIT && text.encode_utf16().count() > MODEL_SYNC_LIMIT
 }
 
 /// textModel.ts `LARGE_FILE_SIZE_THRESHOLD` (UTF-16 units) and `LARGE_FILE_LINE_COUNT_THRESHOLD`, with
@@ -1037,6 +1071,21 @@ pub struct EditorGroup {
 }
 
 impl EditorGroup {
+    pub fn active_tab_id(&self) -> Option<u32> {
+        self.recent.first().copied()
+    }
+
+    /// textModelTokens.ts isAttachedToEditor. A cached editor remains attached without another draw.
+    pub fn shows_tokenizing_model(&self, tab: u32, model: &SharedModel) -> bool {
+        if self.active_tab_id() == Some(tab) || self.other_groups.iter().any(|group| group.recent.first() == Some(&tab)) {
+            return true;
+        }
+        // A split can still display the same model after the original tab closes.
+        std::iter::once(self.id).chain(self.other_groups.iter().map(|group| group.id))
+            .filter_map(|id| self.group_active(id))
+            .any(|(editor, _)| Rc::ptr_eq(&editor.model, model))
+    }
+
     /// The model the code editor edits: the active editor's, or the modified side of the active diff editor.
     pub fn active(&self) -> Option<&OpenEditor> {
         if let Some(id) = self.drawn {
@@ -2123,6 +2172,25 @@ mod tests {
     }
 
     #[test]
+    fn background_tokenization_follows_tabs_across_splits_without_drawing() {
+        let settings = crate::default_settings();
+        let languages = Languages::new(&[]);
+        let document = |name: &str| TextDocument::untitled(Path::new(name), "", None, &languages, &settings.lock().unwrap());
+        let mut group = EditorGroup::default();
+        group.open(document("a"), false);
+        let tab = group.active_tab_id().unwrap();
+        let model = group.active().unwrap().model.clone();
+        assert!(group.shows_tokenizing_model(tab, &model));
+        let split = group.add_group(true);
+        group.open(document("b"), false);
+        assert!(group.shows_tokenizing_model(tab, &model));
+        group.remove_group(split);
+        assert!(!group.shows_tokenizing_model(tab, &model));
+        group.activate(0);
+        assert!(group.shows_tokenizing_model(tab, &model));
+    }
+
+    #[test]
     fn previews_replace_each_other_and_closing_activates_the_recent_editor() {
         let document = |name: &str| TextDocument {
             scheme: "file".into(),
@@ -2138,6 +2206,7 @@ mod tests {
             block_comment: None,
             tokens: Tokenization::default(),
             too_large_for_tokenization: false,
+            too_large_for_syncing: false,
             open_error: None,
         };
         let names = |group: &EditorGroup| group.editors.iter().map(|editor| editor.document().name()).collect::<Vec<_>>();
@@ -2170,6 +2239,7 @@ mod tests {
             block_comment: None,
             tokens: Tokenization::default(),
             too_large_for_tokenization: false,
+            too_large_for_syncing: false,
             open_error: None,
         };
         // A sticky editor's name ends in `*`.
@@ -2230,6 +2300,7 @@ mod tests {
             block_comment: None,
             tokens: Tokenization::default(),
             too_large_for_tokenization: false,
+            too_large_for_syncing: false,
             open_error: None,
         };
         group.open(document, false);
