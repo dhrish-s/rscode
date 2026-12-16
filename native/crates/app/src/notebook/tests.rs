@@ -88,6 +88,16 @@ fn output_items_find_their_cell_by_output_id() {
 }
 
 #[test]
+fn output_items_with_an_explicit_index_but_a_missing_output_id_drop_the_edit() {
+    // Providing an index resolves the cell before the output-id lookup, so a bad or omitted outputId must drop the
+    // edit, not panic. An extension controls this DTO through $tryApplyWorkspaceEdit (#817).
+    let mut model = notebook(&["a", "b"]);
+    let applied = model.apply_edits(&[json!({ "editType": 7, "index": 0, "items": [] })]).unwrap();
+    assert!(applied.event.is_none());
+    assert!(model.cells[0].outputs.is_empty());
+}
+
+#[test]
 fn snapshots_leave_out_transient_metadata() {
     let cells = vec![json!({ "cellKind": CODE, "language": "python", "source": "x", "outputs": [], "metadata": { "keep": 1, "drop": 2 } })];
     let (model, _) = NotebookModel::new(file_uri("/w/a.nb"), "test", &json!({ "cells": cells, "metadata": { "doc": 1 } }), json!({ "transientCellMetadata": { "drop": true } }));
