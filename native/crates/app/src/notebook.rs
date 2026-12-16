@@ -518,7 +518,11 @@ impl NotebookModel {
                 let output_id = edit["outputId"].as_str().unwrap_or_default();
                 let items: Vec<OutputItem> = serde_json::from_value(edit["items"].clone()).map_err(|error| error.to_string())?;
                 let append = edit["append"] == true;
-                let output = self.cells[index].outputs.iter_mut().find(|output| output.id == output_id).expect("found by its id");
+                // _changeCellOutputItems no-ops when findIndex gives below zero, so an outputId the cell does not
+                // carry (an extension can send any id over $tryApplyWorkspaceEdit) must drop the edit, not panic (#817).
+                let Some(output) = self.cells[index].outputs.iter_mut().find(|output| output.id == output_id) else {
+                    return Ok(false);
+                };
                 match append {
                     true => output.items.extend(items.iter().cloned()),
                     false => output.items = items.clone(),
