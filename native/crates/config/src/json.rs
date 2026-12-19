@@ -406,10 +406,8 @@ pub fn visit(text: &str, visitor: &mut dyn Visitor, options: ParseOptions) -> bo
     parser.run()
 }
 
-/// Upstream json.ts recurses too, but on V8 an over-deep file throws a RangeError the config layer swallows; a Rust
-/// stack overflow aborts the process instead, so a deeply nested settings or workspace file would crash on open. The
-/// parser caps nesting and records a parse error past the bound, so the file is treated as invalid, not fatal (#819).
-/// 128 matches serde_json's recursion limit, which already guards package.json and extensions.json.
+/// Caps JSONC nesting so a deeply nested file cannot overflow the Rust stack and abort the process on open.
+/// See port/notes.md "JSONC nesting depth cap" for the bound and what happens to the partial value (#819).
 const MAX_DEPTH: usize = 128;
 
 struct Parser<'a, 'v> {
