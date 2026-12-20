@@ -707,7 +707,7 @@ impl ContentStyle {
         }
         let mut columns = 0.;
         let mut start = 0;
-        for end in icu_segmenter::GraphemeClusterSegmenter::new().segment_str(text).skip(1) {
+        for end in icu_segmenter::GraphemeClusterSegmenter::new().segment_str(&text).skip(1) {
             columns += cluster_columns(&text[start..end]);
             start = end;
         }
