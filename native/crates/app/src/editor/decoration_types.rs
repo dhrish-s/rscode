@@ -10,7 +10,6 @@ use super::Position;
 use super::emoji_columns;
 use super::folding::tracked;
 use super::full_width_columns;
-use super::graphemes::{is_emoji_imprecise, next_char_length};
 use super::injected_text::{InjectedText, InjectionOwner};
 use super::minimap::is_full_width_character;
 
@@ -702,17 +701,15 @@ impl ContentStyle {
     /// grid, and what it still clips, is port/notes.md "Decoration content width" (rscode#526).
     fn text_columns(&self) -> f32 {
         let text = self.text();
-        // Nothing outside ASCII is drawn wide, and ASCII is the whole of almost every content text.
+        // ASCII labels need no grapheme segmentation.
         if text.is_ascii() {
             return text.len() as f32;
         }
-        let chars: Vec<char> = text.chars().collect();
-        let (mut columns, mut at) = (0., 0);
-        while at < chars.len() {
-            let length = next_char_length(&chars, at);
-            let cluster = &chars[at..at + length];
-            columns += cluster_columns(cluster);
-            at += length;
+        let mut columns = 0.;
+        let mut start = 0;
+        for end in icu_segmenter::GraphemeClusterSegmenter::new().segment_str(text).skip(1) {
+            columns += cluster_columns(&text[start..end]);
+            start = end;
         }
         columns
     }
@@ -744,10 +741,10 @@ impl ContentStyle {
 /// The columns a grapheme cluster of a content text is drawn in: an emoji takes the emoji font's advance, an
 /// upstream full-width char (`strings.isFullWidthCharacter`) the editor font's full-width one, every other cluster
 /// one column, its combining marks and joiners drawing inside it.
-fn cluster_columns(cluster: &[char]) -> f32 {
-    let base = cluster[0];
+fn cluster_columns(cluster: &str) -> f32 {
+    let base = cluster.chars().next().expect("a grapheme has a char");
     // An emoji variation selector anywhere in the cluster asks for emoji presentation (UTS #51), a keycap included.
-    if has_emoji_presentation(base) || cluster.contains(&EMOJI_VARIATION_SELECTOR) {
+    if icu_properties::CodePointSetData::new::<icu_properties::props::EmojiPresentation>().contains(base) || cluster.contains(EMOJI_VARIATION_SELECTOR) {
         return emoji_columns();
     }
     if is_full_width_character(base as u32) {
@@ -758,21 +755,6 @@ fn cluster_columns(cluster: &[char]) -> f32 {
 
 /// U+FE0F, the variation selector that asks for a char's emoji form.
 const EMOJI_VARIATION_SELECTOR: char = '\u{FE0F}';
-
-/// Unicode's `Emoji_Presentation` (emoji-data.txt): the chars drawn as an emoji without a variation selector. Past
-/// the BMP the emoji blocks `strings.isEmojiImprecise` knows are drawn as emoji throughout; within it only these
-/// are, the rest of its range (U+2600 to U+27BF, arrows and dingbats such as U+2713) being text by default.
-fn has_emoji_presentation(c: char) -> bool {
-    if c as u32 > 0xFFFF {
-        return is_emoji_imprecise(c);
-    }
-    matches!(
-        c as u32,
-        0x231A..=0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD..=0x25FE | 0x2614..=0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1 | 0x26AA..=0x26AB
-            | 0x26BD..=0x26BE | 0x26C4..=0x26C5 | 0x26CE | 0x26D4 | 0x26EA | 0x26F2..=0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705 | 0x270A..=0x270B | 0x2728
-            | 0x274C | 0x274E | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55
-    )
-}
 
 /// `box-shadow: inset 2px 0 #f00`: the offsets and the color of the first inset shadow.
 fn inset_shadow(css: &str) -> Option<(CssLength, CssLength, CssValue)> {
@@ -821,11 +803,28 @@ pub struct TextDecoration {
     /// The `IMarkdownString`s of `hoverMessage`.
     pub hover_message: Vec<Value>,
     pub stickiness: Stickiness,
+    pub is_whole_line: bool,
 }
 
 impl TextDecoration {
     pub fn new(key: impl Into<String>, start: Position, end: Position) -> Self {
-        TextDecoration { key: key.into(), start, end, render_options: None, hover_message: Vec::new(), stickiness: Stickiness::default() }
+        TextDecoration { key: key.into(), start, end, render_options: None, hover_message: Vec::new(), stickiness: Stickiness::default(), is_whole_line: false }
+    }
+
+    /// Where `before` (`side == 0`) or `after` (`side == 1`) sits in the model: inlineDecorations.ts
+    /// `_getOrCreateViewModelDecoration` expands `isWholeLine` to column 0 of `start.line` through the end of
+    /// `end.line`.
+    pub fn content_position(&self, side: usize, lines: &[String]) -> Position {
+        if self.is_whole_line {
+            match side {
+                0 => Position::new(self.start.line, 0),
+                _ => Position::new(self.end.line, lines.get(self.end.line).map_or(self.end.column, |line| line.chars().count())),
+            }
+        } else if side == 0 {
+            self.start
+        } else {
+            self.end
+        }
     }
 
     /// The decoration is a tracked range of the model: it moves through the replace of `start..end` by text ending
@@ -860,7 +859,7 @@ pub fn decorations_from_options(key: &str, options: &Value) -> Vec<TextDecoratio
         .flatten()
         .filter_map(|option| {
             let range = &option["range"];
-            let position = |line: &str, column: &str| Some(host_position(range[line].as_u64()? as usize, range[column].as_u64()? as usize));
+            let position = |line: &str, column: &str| Some(host_position(host_coord(&range[line])?, host_coord(&range[column])?));
             let mut decoration = TextDecoration::new(key, position("startLineNumber", "startColumn")?, position("endLineNumber", "endColumn")?);
             decoration.render_options = InstanceRenderOptions::from_options(&option["renderOptions"]).map(Box::new);
             decoration.hover_message = match &option["hoverMessage"] {
@@ -876,8 +875,23 @@ pub fn decorations_from_options(key: &str, options: &Value) -> Vec<TextDecoratio
 
 /// `$trySetDecorationsFast(id, key, ranges)`: four 1-based numbers per range.
 pub fn decorations_from_numbers(key: &str, numbers: &Value) -> Vec<TextDecoration> {
-    let numbers: Vec<usize> = numbers.as_array().into_iter().flatten().filter_map(Value::as_u64).map(|number| number as usize).collect();
+    let numbers: Vec<usize> = numbers.as_array().into_iter().flatten().filter_map(host_coord).collect();
     numbers.chunks_exact(4).map(|range| TextDecoration::new(key, host_position(range[0], range[1]), host_position(range[2], range[3]))).collect()
+}
+
+/// A 1-based line or column coordinate from JSON: non-negative integers and finite floats (such as JS
+/// `Number.MAX_VALUE`, used by extensions to mean end of line), floored and saturated to `usize::MAX`
+/// (textModel.ts `_validateRangeRelaxedNoAllocations`).
+fn host_coord(value: &Value) -> Option<usize> {
+    if let Some(number) = value.as_u64() {
+        return Some(usize::try_from(number).unwrap_or(usize::MAX));
+    }
+    let number = value.as_f64()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let floored = number.floor();
+    if floored >= usize::MAX as f64 { Some(usize::MAX) } else { Some(floored as usize) }
 }
 
 /// A 1-based position of the host, its column in UTF-16 units; a line below 1 is the model's start
@@ -891,14 +905,14 @@ fn host_position(line: usize, column: usize) -> Position {
 
 /// Puts each `before` and `after` injected text at its decoration's start and end, which their own stickiness
 /// would not keep.
-pub(super) fn place_decoration_content(decorations: &[TextDecoration], injected_text: &mut [InjectedText]) {
+pub(super) fn place_decoration_content(decorations: &[TextDecoration], lines: &[String], injected_text: &mut [InjectedText]) {
     if decorations.is_empty() {
         return;
     }
     let mut moved = false;
     for injection in injected_text.iter_mut().filter(|injection| injection.owner == InjectionOwner::DecorationContent) {
         let Some(decoration) = decorations.get(injection.id / 2) else { continue };
-        let position = if injection.id % 2 == 0 { decoration.start } else { decoration.end };
+        let position = decoration.content_position(injection.id % 2, lines);
         moved |= injection.position != position;
         injection.position = position;
     }
@@ -937,7 +951,7 @@ impl super::OpenEditor {
         for decoration in &mut self.text_decorations {
             decoration.track(start, end, new_end);
         }
-        place_decoration_content(&self.text_decorations, &mut self.injected_text);
+        place_decoration_content(&self.text_decorations, &self.model.borrow().document.lines, &mut self.injected_text);
     }
 }
 
@@ -1039,6 +1053,8 @@ mod tests {
         let content = |text: &str| ContentStyle::resolve(DecorationType::new(&json!({ "after": { "contentText": text } }), 0).style(false).after.as_ref().unwrap().declarations.iter());
         assert_eq!(content("\u{2705}").layout(10., 6.).width, 15.);
         assert_eq!(content("\u{274C} 4.19.0").layout(10., 6.).width, 15. + 7. * 6.);
+        assert_eq!(content("🇺🇸🇩🇪").layout(10., 6.).width, 30.);
+        assert_eq!(content("🀄🃏🆎").layout(10., 6.).width, 45.);
         // A cluster is drawn once: the variation selector of `⚠️`, the joiners and marks of a family, the skin tone
         // of a hand, and the `1` of a keycap, add nothing of their own.
         assert_eq!(content("\u{26A0}\u{FE0F}").layout(10., 6.).width, 15.);
@@ -1184,5 +1200,26 @@ mod tests {
         let mut decoration = TextDecoration::new("k", at(2), at(3));
         decoration.track(at(0), at(3), at(1));
         assert_eq!((decoration.start, decoration.end), (at(1), at(1)));
+    }
+
+    /// Extensions such as GitLens pass JS `Number.MAX_VALUE` (`f64::MAX`) for end-of-line columns; non-negative
+    /// finite floats saturate to `usize::MAX` instead of dropping the decoration, while negative and non-number
+    /// values are still rejected.
+    #[test]
+    fn large_float_range_coordinates_saturate_instead_of_dropping() {
+        let options = decorations_from_options(
+            "k",
+            &json!([
+                { "range": { "startLineNumber": 2, "startColumn": f64::MAX, "endLineNumber": 2, "endColumn": f64::MAX } },
+                { "range": { "startLineNumber": 1, "startColumn": -1, "endLineNumber": 1, "endColumn": 2 } },
+                { "range": { "startLineNumber": 1, "startColumn": "bad", "endLineNumber": 1, "endColumn": 2 } },
+            ]),
+        );
+        assert_eq!(options.len(), 1);
+        assert_eq!((options[0].start, options[0].end), (Position::new(1, usize::MAX - 1), Position::new(1, usize::MAX - 1)));
+
+        let fast = decorations_from_numbers("k", &json!([2, f64::MAX, 2, f64::MAX]));
+        assert_eq!(fast.len(), 1);
+        assert_eq!((fast[0].start, fast[0].end), (Position::new(1, usize::MAX - 1), Position::new(1, usize::MAX - 1)));
     }
 }
