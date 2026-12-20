@@ -50,7 +50,7 @@ impl Workbench {
 
     // mainThreadEditors.ts: an editor the host no longer has is left alone, without an error.
     pub(crate) fn show_host_editor(&mut self, args: &[Value], window: &mut Window, cx: &mut Context<Self>) -> HostResult {
-        let Some(group) = self.host_editor_group(args[0].as_str().unwrap_or_default()) else { return Ok(Value::Null) };
+        let Some(group) = self.host_editor_group(args.first().and_then(Value::as_str).unwrap_or_default()) else { return Ok(Value::Null) };
         let uri = self.editors.group_active(group).expect("found above").0.document().uri();
         let position = args.get(1).cloned().unwrap_or(Value::Null);
         self.try_show_text_document(&uri, &json!({ "position": position, "preserveFocus": false }), window, cx)?;
@@ -58,7 +58,7 @@ impl Workbench {
     }
 
     pub(crate) fn hide_host_editor(&mut self, args: &[Value], window: &mut Window, cx: &mut Context<Self>) -> HostResult {
-        let Some(group) = self.host_editor_group(args[0].as_str().unwrap_or_default()) else { return Ok(Value::Null) };
+        let Some(group) = self.host_editor_group(args.first().and_then(Value::as_str).unwrap_or_default()) else { return Ok(Value::Null) };
         self.focus_group(group, window, cx);
         let index = self.editors.active_index().expect("the group shows the editor");
         // shortcut: answers before a dirty editor's save prompt closes it, upstream awaits closeEditor; route through the forwarded requests if an extension awaits it.
@@ -68,7 +68,7 @@ impl Workbench {
 
     /// Runs `run` with the host's text editor `args[0]` active: a group's active editor or a peek widget's editor.
     pub(crate) fn with_host_editor(&mut self, args: &[Value], run: impl FnOnce(&mut Self) -> HostResult) -> HostResult {
-        let id = args[0].as_str().unwrap_or_default();
+        let id = args.first().and_then(Value::as_str).unwrap_or_default();
         let group = self.host_editor_group(id);
         let peek = self.editors.peek_editors.iter().map(|peek| &peek.editor).find(|editor| snapshot_id(editor) == id).map(|editor| editor.model_id);
         match (group, peek) {
@@ -79,7 +79,7 @@ impl Workbench {
     }
 
     pub(crate) fn set_host_decorations(&mut self, key: &str, mut decorations: Vec<TextDecoration>, cx: &mut Context<Self>) -> HostResult {
-        let stickiness = self.editors.decoration_types.get(key).map(|decoration_type| decoration_type.stickiness).unwrap_or_default();
+        let (stickiness, is_whole_line) = self.editors.decoration_types.get(key).map(|decoration_type| (decoration_type.stickiness, decoration_type.style(false).is_whole_line)).unwrap_or_default();
         let editor = self.editors.active_mut().expect("with_host_editor made it active");
         // textModel.ts `_validateRangeRelaxedNoAllocations`: an extension's range is kept inside the model and ordered,
         // its UTF-16 columns as chars.
@@ -95,13 +95,15 @@ impl Workbench {
             let (start, end) = (clamp(decoration.start), clamp(decoration.end));
             (decoration.start, decoration.end) = (start.min(end), start.max(end));
             decoration.stickiness = stickiness;
+            decoration.is_whole_line = is_whole_line;
         }
         drop(document);
         editor.text_decorations.retain(|decoration| decoration.key != key);
         editor.text_decorations.extend(decorations);
         let injections = self.decoration_content_text(self.editors.active().expect("found above"));
         self.editors.active_mut().expect("found above").set_injected_text(InjectionOwner::DecorationContent, injections);
-        cx.notify();
+        // The editor draws its decorations: the parts that show it draw again, not the whole Workbench.
+        self.notify_active_editor_parts(cx);
         Ok(Value::Null)
     }
 
@@ -533,7 +535,7 @@ impl Workbench {
         if let Some(link) = resource.as_str() {
             // extHostApiCommands.ts lets only http and https strings through; the opener service shows them in the browser.
             if !matches!(link.split(':').next(), Some("http" | "https")) {
-                return Err(serialized_error(&format!("Unable to open '{link}'")));
+                return Err(serialized_error(&crate::nls::localize_args("vs/workbench/browser/parts/editor/editorPanes#editorOpenErrorDialog", "Unable to open '{0}'", &[link])));
             }
             drop(self.open_link(super::opener::Target::Text(link.to_owned()), super::opener::OpenOptions::default(), window, cx));
             return Ok(Value::Null);
@@ -572,8 +574,7 @@ impl Workbench {
             return Ok(Value::Null);
         }
         editor.set_selections(selections);
-        self.cursor_position_changed(Cursor { moved: true, source: "api", reveal: Reveal::Nothing }, cx);
-        cx.notify();
+        self.editor_cursor_changed(Cursor { moved: true, source: "api", reveal: Reveal::Nothing }, cx);
         Ok(Value::Null)
     }
 
@@ -640,8 +641,9 @@ impl Workbench {
         }
         let editor = self.editors.active().expect("with_host_editor made it active");
         let options = self.host_editor_options(editor);
+        // The editor draws the cursor style and the line numbers, the status bar the indentation.
         if self.host.send_options(editor, options) {
-            cx.notify();
+            self.notify_active_editor_parts(cx);
         }
         Ok(Value::Null)
     }
@@ -653,7 +655,7 @@ impl Workbench {
             return Ok(json!(false));
         }
         if let Some(eol_change) = options["setEndOfLine"].as_u64().and_then(|sequence| editor.push_eol(sequence)) {
-            self.model_content_changed(Some(eol_change), Cursor::model_change(), cx);
+            self.editor_content_changed(Some(eol_change), Cursor::model_change(), cx);
         }
         let editor = self.editors.active_mut().expect("with_host_editor made it active");
         let edits = edits
@@ -673,7 +675,7 @@ impl Workbench {
             editor.push_undo_stop();
         }
         if change.is_some() {
-            self.model_content_changed(change, Cursor { moved: true, source: "MainThreadTextEditor", reveal: Reveal::All }, cx);
+            self.editor_content_changed(change, Cursor { moved: true, source: "MainThreadTextEditor", reveal: Reveal::All }, cx);
         }
         Ok(json!(true))
     }
@@ -746,7 +748,7 @@ fn snippet_variable(name: &str, editor: &OpenEditor, languages: &Languages, star
     }
 }
 
-fn saved_already(saved: bool) -> futures::channel::oneshot::Receiver<bool> {
+pub(super) fn saved_already(saved: bool) -> futures::channel::oneshot::Receiver<bool> {
     let (sender, receiver) = futures::channel::oneshot::channel();
     _ = sender.send(saved);
     receiver

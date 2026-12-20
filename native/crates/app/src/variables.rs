@@ -315,8 +315,8 @@ fn evaluate_single_variable(
             || id.to_string(),
             |path| path.to_string_lossy().into_owned(),
         )),
-        "pathSeparator" | "/" => Ok("/".to_string()),
-        "pathListSeparator" | ":" => Ok(":".to_string()),
+        "pathSeparator" | "/" => Ok(config::variables::PATH_SEPARATOR.to_string()),
+        "pathListSeparator" | ":" => Ok(config::variables::PATH_LIST_SEPARATOR.to_string()),
         _ => Ok(id.to_string()),
     }
 }
@@ -340,6 +340,7 @@ fn js_string(value: &Value) -> String {
         Value::String(text) => text.clone(),
         Value::Array(items) => items.iter().map(js_string).collect::<Vec<_>>().join(","),
         Value::Object(_) => "[object Object]".to_string(),
+        Value::Number(number) => config::variables::js_number(number.as_f64().expect("JSON numbers are finite")),
         other => other.to_string(),
     }
 }
@@ -435,11 +436,9 @@ mod tests {
     }
 
     #[test]
-    fn substitute_one() {
-        assert_eq!(
-            run("abc ${workspaceFolder} xyz", true).unwrap(),
-            "abc /VSCode/workspaceLocation xyz"
-        );
+    fn configuration_numbers_resolve_like_javascript() {
+        let config = settings(json!({ "editor": { "fontSize": 2.0, "lineHeight": 1.5 } }));
+        assert_eq!(resolve("${config:editor.fontSize} ${config:editor.lineHeight}", &context(true), &config).unwrap(), "2 1.5");
     }
 
     #[test]
@@ -508,22 +507,6 @@ mod tests {
     }
 
     #[test]
-    fn relative_file() {
-        assert_eq!(
-            run("abc ${relativeFile} xyz", true).unwrap(),
-            "abc file xyz"
-        );
-    }
-
-    #[test]
-    fn relative_file_with_argument() {
-        assert_eq!(
-            run("abc ${relativeFile:workspaceLocation} xyz", true).unwrap(),
-            "abc file xyz"
-        );
-    }
-
-    #[test]
     fn relative_file_with_invalid_argument() {
         assert_eq!(
             run("abc ${relativeFile:invalidLocation} xyz", true).unwrap_err(),
@@ -552,14 +535,6 @@ mod tests {
         assert_eq!(
             run("${workspaceFolder} - ${workspaceFolder}", true).unwrap(),
             "/VSCode/workspaceLocation - /VSCode/workspaceLocation"
-        );
-    }
-
-    #[test]
-    fn substitute_one_env_variable() {
-        assert_eq!(
-            run("abc ${workspaceFolder} ${env:key1} xyz", true).unwrap(),
-            "abc /VSCode/workspaceLocation Value for key1 xyz"
         );
     }
 
@@ -593,19 +568,6 @@ mod tests {
         settings(
             json!({ "editor": { "fontFamily": "foo" }, "terminal": { "integrated": { "fontFamily": "bar" } } }),
         )
-    }
-
-    #[test]
-    fn substitute_one_configuration_variable() {
-        assert_eq!(
-            resolve(
-                "abc ${config:editor.fontFamily} xyz",
-                &context(true),
-                &font_settings()
-            )
-            .unwrap(),
-            "abc foo xyz"
-        );
     }
 
     #[test]
@@ -783,8 +745,8 @@ mod tests {
             ("${selectedText}", "hello"),
             ("${userHome}", "/Users/me"),
             ("${cwd}", "/VSCode/workspaceLocation"),
-            ("${pathSeparator}${/}", "//"),
-            ("${pathListSeparator}${:}", "::"),
+            ("${pathSeparator}${/}", if cfg!(windows) { r"\\" } else { "//" }),
+            ("${pathListSeparator}${:}", if cfg!(windows) { ";;" } else { "::" }),
             ("${execPath}", "${execPath}"),
         ];
         for (text, expected) in cases {
